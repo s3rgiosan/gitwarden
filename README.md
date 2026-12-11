@@ -12,7 +12,7 @@ More: [Claude Code setup](docs/claude-code.md), [security model](docs/security.m
 
 An agent that can push needs a GitHub token. Anything the sandbox can read, a prompt injection can read too.
 
-Claude Code can mask a credential: commands see a placeholder, and the sandbox proxy swaps in the real value on the way out. That works for `Authorization: Bearer` (the `gh` CLI). It doesn't work for git: GitHub's git endpoint only takes the token as Basic auth (`Bearer` gets 401), and the placeholder inside the base64 isn't swapped.
+Claude Code can mask a credential: commands see a placeholder, and the sandbox proxy swaps in the real value on the way out. That works for `Authorization: Bearer`. It doesn't work for git: GitHub's git endpoint only takes the token as Basic auth (`Bearer` gets 401), and the placeholder inside the base64 isn't swapped.
 
 gitwarden runs outside the sandbox, as its own user. The sandbox only needs to reach gitwarden on loopback, not github.com, so an agent can't push to an attacker's repo with the attacker's token either.
 
@@ -58,7 +58,7 @@ agent (sandbox) ──git over http──► gitwarden 127.0.0.3:8080 ──http
 
 - It doesn't see force pushes. A force push to a feature branch goes through; the default branch is refused anyway.
 - The rules are on the proxy only. Anyone who has the token can still push to `main`. On GitHub, rulesets on the default branch are the backstop (private repos need a paid plan for them).
-- `gh` isn't wired in. Agents use `curl` against `/api/…`, or `gh` with Claude Code's masked `GH_TOKEN` (Bearer works there).
+- `gh` isn't wired in. Agents use `curl` against `/api/…`. `gh` sends `Authorization: token <value>`, and Claude Code's masking is untested with that scheme.
 - Size and time limits:
   - 64 connections at a time.
   - A connection with no traffic for 5 minutes is closed, both to the client and to GitHub.

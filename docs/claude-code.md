@@ -54,4 +54,4 @@ On the host, `journalctl -u gitwarden` shows one line per request.
 
 ## Why not credential masking
 
-Claude Code can mask a credential (`sandbox.credentials`): commands see a placeholder, and the sandbox proxy swaps in the real value. With Claude Code 2.1.341 the swap worked for a plain `Authorization: Bearer <placeholder>` header, but not for Basic auth, where the placeholder is inside base64. GitHub's git endpoint answered 401 to a valid token sent as Bearer and 200 to the same token as Basic, so git can't use a masked token. `gh` can, because it sends Bearer.
+Claude Code can mask a credential (`sandbox.credentials`): commands see a placeholder, and the sandbox proxy swaps in the real value. With Claude Code 2.1.341 the swap worked for a plain `Authorization: Bearer <placeholder>` header, but not for Basic auth, where the placeholder is inside base64. GitHub's git endpoint answered 401 to a valid token sent as Bearer and 200 to the same token as Basic, so git can't use a masked token. `gh` sends `Authorization: token <value>`, and masking is untested with that scheme.
