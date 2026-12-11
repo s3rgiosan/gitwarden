@@ -1,0 +1,766 @@
+#!/usr/bin/node
+// gitwarden: a small HTTP proxy on loopback between git clients and GitHub.
+// It holds the GitHub tokens, so the clients (for example, AI agents in a
+// sandbox) never see them. See README.md for the setup.
+//
+// Rules:
+// - Only the owners in the config get a token. Each owner has its own token.
+// - git push: the proxy reads the ref update commands at the start of the
+//   request body. It refuses the whole push if one command updates the
+//   default branch or a protected branch, or updates a ref outside
+//   refs/heads/ and refs/tags/. It also refuses deletes and tags, unless
+//   the config allows them.
+// - The GitHub API: only the paths and methods in API_RULES. There is no
+//   rule to merge a pull request.
+// - The proxy removes the client's own Authorization header and adds the
+//   owner's token. It never writes a token to the log.
+// - Each request is written to stdout as one JSON line.
+//
+// The settings come from /etc/gitwarden.json, or from the file that
+// GITWARDEN_CONFIG names. The tokens come from files: an absolute path, or a
+// systemd credential name (LoadCredential=) in CREDENTIALS_DIRECTORY.
+
+'use strict';
+
+const fs = require('node:fs');
+const http = require('node:http');
+const https = require('node:https');
+const path = require('node:path');
+const { finished, pipeline, Readable } = require('node:stream');
+const zlib = require('node:zlib');
+
+const VERSION = '0.1.0';
+
+const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
+const BRANCH_RE = /^[^\s~^:?*[\\]+$/;
+const GIT_PATH_RE = /^\/([^/]+)\/([^/]+)\/(info\/refs|git-upload-pack|git-receive-pack)$/;
+const API_PREFIX = '/api';
+const SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const ZERO_OID_RE = /^0+$/;
+
+// Requests to the GitHub API that the proxy forwards. Each path starts with
+// /repos/<owner>/<repo>, so the proxy can select the owner's token.
+const API_RULES = [
+  { method: 'GET', re: /^\/repos\/[^/]+\/[^/]+(?:\/.*)?$/ },
+  { method: 'POST', re: /^\/repos\/[^/]+\/[^/]+\/pulls$/ },
+  { method: 'PATCH', re: /^\/repos\/[^/]+\/[^/]+\/pulls\/\d+$/ },
+  { method: 'POST', re: /^\/repos\/[^/]+\/[^/]+\/issues\/\d+\/comments$/ },
+  { method: 'POST', re: /^\/repos\/[^/]+\/[^/]+\/pulls\/\d+\/comments\/\d+\/replies$/ },
+];
+
+// Hop-by-hop headers. The proxy never forwards them.
+const HOP_HEADERS = new Set([
+  'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+  'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade',
+]);
+
+// Client headers that the proxy forwards to GitHub. All other headers stay
+// behind, the client's Authorization header too.
+const GIT_REQUEST_HEADERS = [
+  'accept', 'accept-encoding', 'content-encoding', 'content-length',
+  'content-type', 'git-protocol', 'user-agent',
+];
+const API_REQUEST_HEADERS = [
+  'accept', 'content-length', 'content-type', 'user-agent',
+  'x-github-api-version',
+];
+
+const MAX_COMMAND_BYTES = 1024 * 1024;
+const MAX_API_BODY_BYTES = 1024 * 1024;
+const MAX_REFUSED_BODY_BYTES = 512 * 1024 * 1024;
+const MAX_DISCARD_BYTES = 8 * 1024 * 1024;
+const IDLE_TIMEOUT_MS = 5 * 60 * 1000;
+const LOOKUP_TIMEOUT_MS = 20 * 1000;
+
+class Refusal extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// --- config ---------------------------------------------------------------
+
+function loadConfig(file) {
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (err) {
+    throw new Error(`cannot read config ${file}: ${err.message}`);
+  }
+  return checkConfig(raw);
+}
+
+function checkConfig(raw) {
+  const fail = (msg) => { throw new Error(`config: ${msg}`); };
+  if (!raw || typeof raw !== 'object') fail('must be an object');
+
+  const listen = raw.listen || {};
+  const host = listen.host ?? '127.0.0.1';
+  const port = listen.port ?? 8080;
+  if (typeof host !== 'string' || !host) fail('listen.host must be a string');
+  if (!Number.isInteger(port) || port < 0 || port > 65535) fail('listen.port must be a port number');
+
+  if (!raw.owners || typeof raw.owners !== 'object' || Array.isArray(raw.owners)) fail('owners must be an object');
+  const owners = new Map();
+  for (const [name, entry] of Object.entries(raw.owners)) {
+    if (!OWNER_RE.test(name)) fail(`owner name ${JSON.stringify(name)} is not valid`);
+    if (!entry || typeof entry.token !== 'string' || !entry.token) fail(`owners.${name}.token must be a string`);
+    let repos = null;
+    if (entry.repos !== undefined) {
+      if (!Array.isArray(entry.repos) || !entry.repos.every((r) => typeof r === 'string' && REPO_RE.test(r))) {
+        fail(`owners.${name}.repos must be a list of repository names`);
+      }
+      repos = new Set(entry.repos.map((r) => r.toLowerCase()));
+    }
+    owners.set(name.toLowerCase(), { name, token: entry.token, repos });
+  }
+  if (owners.size === 0) fail('owners must name at least one owner');
+
+  const protectedBranches = raw.protectedBranches ?? [];
+  if (!Array.isArray(protectedBranches) || !protectedBranches.every((b) => typeof b === 'string' && BRANCH_RE.test(b))) {
+    fail('protectedBranches must be a list of branch names');
+  }
+
+  const bool = (key, def) => {
+    const v = raw[key] ?? def;
+    if (typeof v !== 'boolean') fail(`${key} must be true or false`);
+    return v;
+  };
+  const url = (key, def) => {
+    const v = raw[key] ?? def;
+    let u;
+    try { u = new URL(v); } catch { fail(`${key} must be a URL`); }
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') fail(`${key} must be an http or https URL`);
+    return u.origin;
+  };
+
+  return {
+    host,
+    port,
+    owners,
+    protectedBranches,
+    allowTags: bool('allowTags', false),
+    allowDeletes: bool('allowDeletes', false),
+    publicRead: bool('publicRead', false),
+    api: bool('api', true),
+    gitUpstream: url('gitUpstream', 'https://github.com'),
+    apiUpstream: url('apiUpstream', 'https://api.github.com'),
+  };
+}
+
+// Reads the token on each request, so a new token takes effect without a
+// restart.
+function readToken(ref) {
+  let file = ref;
+  if (!path.isAbsolute(ref)) {
+    const dir = process.env.CREDENTIALS_DIRECTORY;
+    if (!dir || ref.includes('/')) throw new Refusal(500, 'token file is not available');
+    file = path.join(dir, ref);
+  }
+  let token;
+  try {
+    token = fs.readFileSync(file, 'utf8').trim();
+  } catch {
+    throw new Refusal(500, 'token file is not available');
+  }
+  if (!token || /\s/.test(token)) throw new Refusal(500, 'token file is not valid');
+  return token;
+}
+
+// --- pkt-line -------------------------------------------------------------
+
+// Makes a parser that takes the request body one chunk at a time and reads
+// pkt-lines until the first flush-pkt. It joins chunks only when a full
+// header or a full line is available, so the work stays linear in the body
+// size. push() returns { done: true, lines } at the flush-pkt, else
+// { done: false }.
+function createPktParser() {
+  const lines = [];
+  let pending = [];
+  let pendingLen = 0;
+  let need = 4;
+  let lineLen = 0;
+  let done = false;
+  return {
+    push(chunk) {
+      if (done) return { done: true, lines };
+      pending.push(chunk);
+      pendingLen += chunk.length;
+      while (pendingLen >= need) {
+        const buf = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingLen);
+        pending = [buf];
+        if (lineLen === 0) {
+          const hex = buf.toString('latin1', 0, 4);
+          if (!/^[0-9a-f]{4}$/.test(hex)) throw new Refusal(400, 'request body is not a pkt-line stream');
+          const len = parseInt(hex, 16);
+          if (len === 0) {
+            done = true;
+            return { done: true, lines };
+          }
+          if (len < 4) throw new Refusal(400, 'request body is not a pkt-line stream');
+          lineLen = len;
+          need = len;
+        } else {
+          lines.push(buf.toString('utf8', 4, lineLen));
+          const rest = buf.subarray(lineLen);
+          pending = rest.length ? [rest] : [];
+          pendingLen = rest.length;
+          lineLen = 0;
+          need = 4;
+        }
+      }
+      return { done: false };
+    },
+  };
+}
+
+// Parses pkt-lines from the start of buf until the first flush-pkt.
+function parsePktLines(buf) {
+  return createPktParser().push(buf);
+}
+
+function pkt(text) {
+  const body = Buffer.from(text, 'utf8');
+  return Buffer.concat([Buffer.from((body.length + 4).toString(16).padStart(4, '0'), 'latin1'), body]);
+}
+
+// Turns the command list of a receive-pack request into
+// { commands: [{ oldOid, newOid, ref }], capabilities }.
+function parseCommands(lines) {
+  const commands = [];
+  let capabilities = [];
+  for (const raw of lines) {
+    let line = raw.endsWith('\n') ? raw.slice(0, -1) : raw;
+    if (line.startsWith('shallow ')) continue;
+    if (line.startsWith('push-cert')) throw new Refusal(403, 'signed pushes are not supported');
+    const nul = line.indexOf('\0');
+    if (nul !== -1) {
+      if (commands.length === 0) capabilities = line.slice(nul + 1).trim().split(/\s+/).filter(Boolean);
+      line = line.slice(0, nul);
+    }
+    const m = /^([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) (\S+)$/.exec(line);
+    if (!m) throw new Refusal(400, 'push command is not valid');
+    commands.push({ oldOid: m[1], newOid: m[2], ref: m[3] });
+  }
+  if (commands.length === 0) throw new Refusal(400, 'push has no commands');
+  return { commands, capabilities };
+}
+
+// Returns the reason to refuse the push, or null to let it through.
+function checkCommands(commands, rules) {
+  for (const c of commands) {
+    if (ZERO_OID_RE.test(c.newOid) && !rules.allowDeletes) {
+      return `deleting ${c.ref} is not allowed`;
+    }
+    if (c.ref.startsWith('refs/heads/')) {
+      const branch = c.ref.slice('refs/heads/'.length);
+      if (branch === rules.defaultBranch) {
+        return `pushing to the default branch (${branch}) is not allowed; push another branch and open a pull request`;
+      }
+      if (rules.protectedBranches.includes(branch)) {
+        return `pushing to the protected branch ${branch} is not allowed`;
+      }
+    } else if (c.ref.startsWith('refs/tags/')) {
+      if (!rules.allowTags) return `pushing tags is not allowed (${c.ref})`;
+    } else {
+      return `pushing to ${c.ref} is not allowed`;
+    }
+  }
+  return null;
+}
+
+// Builds a receive-pack result that refuses every command, so git shows
+// the reason as "[remote rejected]". Uses the side band when the client
+// asked for it.
+function refusalResult(commands, capabilities, reason) {
+  const report = [pkt('unpack ok\n')];
+  for (const c of commands) report.push(pkt(`ng ${c.ref} ${reason}\n`));
+  report.push(Buffer.from('0000', 'latin1'));
+  const sideband = capabilities.includes('side-band-64k') || capabilities.includes('side-band');
+  if (!sideband) return Buffer.concat(report);
+  const band = (n, data) => Buffer.concat([
+    Buffer.from((data.length + 5).toString(16).padStart(4, '0'), 'latin1'),
+    Buffer.from([n]),
+    data,
+  ]);
+  return Buffer.concat([
+    band(2, Buffer.from(`gitwarden: ${reason}\n`, 'utf8')),
+    band(1, Buffer.concat(report)),
+    Buffer.from('0000', 'latin1'),
+  ]);
+}
+
+// Reads src until the end of the command list. Resolves with the bytes read
+// so far (head) and the parsed lines. src is paused when the promise settles.
+function readCommandList(src) {
+  return new Promise((resolve, reject) => {
+    const parser = createPktParser();
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      src.off('data', onData);
+      src.off('end', onEnd);
+      src.off('error', onError);
+      src.off('close', onClose);
+      src.pause();
+      if (err) reject(err); else resolve(value);
+    };
+    const onData = (chunk) => {
+      chunks.push(chunk);
+      size += chunk.length;
+      let parsed;
+      try {
+        parsed = parser.push(chunk);
+      } catch (err) {
+        finish(err);
+        return;
+      }
+      if (parsed.done) finish(null, { head: Buffer.concat(chunks, size), lines: parsed.lines });
+      else if (size > MAX_COMMAND_BYTES) finish(new Refusal(413, 'push command list is too long'));
+    };
+    const onEnd = () => finish(new Refusal(400, 'push request ended before the command list'));
+    const onError = () => finish(new Refusal(400, 'push request body is not valid'));
+    const onClose = () => finish(new Refusal(400, 'push request ended before the command list'));
+    src.on('data', onData);
+    src.on('end', onEnd);
+    src.on('error', onError);
+    src.on('close', onClose);
+  });
+}
+
+// --- GitHub ---------------------------------------------------------------
+
+function pickHeaders(headers, names) {
+  const out = {};
+  for (const name of names) {
+    if (headers[name] !== undefined) out[name] = headers[name];
+  }
+  return out;
+}
+
+function responseHeaders(headers) {
+  const out = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (HOP_HEADERS.has(name) || name === 'set-cookie' || name === 'www-authenticate') continue;
+    out[name] = value;
+  }
+  return out;
+}
+
+function requestModule(origin) {
+  return origin.startsWith('https:') ? https : http;
+}
+
+// Gets the default branch of a repository from the API. Asks again for each
+// push, so a changed default branch takes effect at once. Fails closed: any
+// error refuses the push.
+function makeDefaultBranchLookup(config) {
+  return function lookup(owner, repo, token) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const settle = (err, branch) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err); else resolve(branch);
+      };
+      const url = new URL(`/repos/${owner}/${repo}`, config.apiUpstream);
+      const req = requestModule(config.apiUpstream).request(url, {
+        method: 'GET',
+        headers: {
+          accept: 'application/vnd.github+json',
+          authorization: `Bearer ${token}`,
+          'user-agent': `gitwarden/${VERSION}`,
+          'x-github-api-version': '2022-11-28',
+        },
+        agent: false,
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        finished(res, (err) => {
+          if (err) {
+            settle(new Refusal(502, 'cannot read the default branch (GitHub API answer broke off)'));
+            return;
+          }
+          if (res.statusCode !== 200) {
+            settle(new Refusal(403, `cannot read the default branch (GitHub API status ${res.statusCode})`));
+            return;
+          }
+          let branch;
+          try {
+            branch = JSON.parse(Buffer.concat(chunks).toString('utf8')).default_branch;
+          } catch {
+            branch = null;
+          }
+          if (typeof branch !== 'string' || !branch) {
+            settle(new Refusal(403, 'cannot read the default branch (bad API response)'));
+            return;
+          }
+          settle(null, branch);
+        });
+      });
+      const timer = setTimeout(() => {
+        req.destroy();
+        settle(new Refusal(504, 'cannot read the default branch (GitHub API timeout)'));
+      }, LOOKUP_TIMEOUT_MS);
+      req.on('error', () => settle(new Refusal(502, 'cannot read the default branch (GitHub API not reachable)')));
+      req.end();
+    });
+  };
+}
+
+// Sends the request to GitHub and streams the answer back to the client.
+// body is { head, rest } (head bytes already read, then the rest of the
+// stream), a readable stream, or null. mapStatus can change the status code
+// that the client gets.
+function forward(res, origin, target, method, headers, body, log, mapStatus = (s) => s) {
+  return new Promise((resolve) => {
+    const url = new URL(target, origin);
+    // agent: false gives each request its own connection, so requests of
+    // different owners never share a socket.
+    const up = requestModule(origin).request(url, { method, headers, agent: false }, (upRes) => {
+      const status = mapStatus(upRes.statusCode);
+      log.status = status;
+      res.writeHead(status, responseHeaders(upRes.headers));
+      // pipeline destroys both sides when the client goes away, so the
+      // connection to GitHub never stays open.
+      pipeline(upRes, res, (err) => {
+        if (err) {
+          log.error = log.error || 'client or upstream closed the connection';
+          up.destroy();
+        }
+        resolve();
+      });
+    });
+    up.setTimeout(IDLE_TIMEOUT_MS, () => up.destroy(new Error('upstream idle timeout')));
+    up.on('error', (err) => {
+      log.error = `upstream: ${err.code || err.message}`;
+      if (!res.headersSent) {
+        log.status = 502;
+        res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' });
+        res.end('gitwarden: GitHub is not reachable\n');
+      } else {
+        res.destroy();
+      }
+      resolve();
+    });
+    // If the client body fails or closes early, pipeline destroys up. up
+    // then emits 'error', and the handler above ends the response.
+    const src = body && body.head ? body.rest : body;
+    if (body && body.head) up.write(body.head);
+    if (!src || src.readableEnded) up.end();
+    else pipeline(src, up, () => {});
+  });
+}
+
+// --- handlers -------------------------------------------------------------
+
+// A 401 makes git ask for a password. The client has no password to give,
+// so the proxy sends 403 on git requests.
+function gitStatus(status) {
+  return status === 401 ? 403 : status;
+}
+
+function findOwner(config, owner) {
+  return config.owners.get(owner.toLowerCase()) || null;
+}
+
+function checkRepoName(repo) {
+  if (!REPO_RE.test(repo) || repo === '.' || repo === '..') throw new Refusal(404, 'repository name is not valid');
+}
+
+async function handleGit(req, res, config, lookupDefaultBranch, log, match, search) {
+  const owner = match[1];
+  let repo = match[2];
+  const action = match[3];
+  if (!OWNER_RE.test(owner)) throw new Refusal(404, 'owner name is not valid');
+  if (repo.endsWith('.git')) repo = repo.slice(0, -4);
+  checkRepoName(repo);
+  log.owner = owner;
+  log.repo = repo;
+
+  let service;
+  if (action === 'info/refs') {
+    if (req.method !== 'GET') throw new Refusal(405, 'method not allowed');
+    const params = new URLSearchParams(search);
+    service = params.get('service');
+    if (service !== 'git-upload-pack' && service !== 'git-receive-pack') {
+      throw new Refusal(403, 'only smart HTTP is supported');
+    }
+  } else {
+    if (req.method !== 'POST') throw new Refusal(405, 'method not allowed');
+    service = action;
+  }
+  log.service = service;
+
+  const entry = findOwner(config, owner);
+  if (entry && entry.repos && !entry.repos.has(repo.toLowerCase())) {
+    throw new Refusal(403, `${owner}/${repo} is not in the allowed repositories`);
+  }
+  let token = null;
+  if (entry) {
+    token = readToken(entry.token);
+  } else if (!(config.publicRead && service === 'git-upload-pack')) {
+    throw new Refusal(403, `owner ${owner} is not allowed`);
+  }
+
+  const headers = pickHeaders(req.headers, GIT_REQUEST_HEADERS);
+  headers['user-agent'] = headers['user-agent'] || `gitwarden/${VERSION}`;
+  if (req.method === 'GET') {
+    // Nothing is forwarded after the headers, so no body headers either.
+    delete headers['content-length'];
+    delete headers['content-encoding'];
+  }
+  if (service === 'git-receive-pack') delete headers['git-protocol'];
+  if (token) headers.authorization = `Basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`;
+  const target = action === 'info/refs'
+    ? `/${owner}/${repo}.git/info/refs?service=${service}`
+    : `/${owner}/${repo}.git/${service}`;
+
+  if (action !== 'git-receive-pack') {
+    await forward(res, config.gitUpstream, target, req.method, headers, req.method === 'POST' ? req : null, log, gitStatus);
+    return;
+  }
+
+  // git push: read the command list, check it, then send the whole body.
+  let src = req;
+  const encoding = (req.headers['content-encoding'] || '').toLowerCase();
+  if (encoding === 'gzip') {
+    src = zlib.createGunzip();
+    pipeline(req, src, () => {});
+    delete headers['content-encoding'];
+    delete headers['content-length'];
+  } else if (encoding && encoding !== 'identity') {
+    throw new Refusal(415, `content encoding ${encoding} is not supported`);
+  }
+  // Keep one error listener for the whole request. A bad gzip stream or a
+  // client that goes away must not stop the process.
+  let bodyError = null;
+  src.on('error', (err) => { bodyError = err; });
+  const { head, lines } = await readCommandList(src);
+  const { commands, capabilities } = parseCommands(lines);
+  log.refs = commands.map((c) => (ZERO_OID_RE.test(c.newOid) ? `-${c.ref}` : c.ref));
+
+  let reason;
+  try {
+    const defaultBranch = await lookupDefaultBranch(owner, repo, token);
+    reason = checkCommands(commands, {
+      defaultBranch,
+      protectedBranches: config.protectedBranches,
+      allowTags: config.allowTags,
+      allowDeletes: config.allowDeletes,
+    });
+  } catch (err) {
+    if (!(err instanceof Refusal)) throw err;
+    reason = err.message;
+  }
+  if (bodyError) throw new Refusal(400, 'push request body is not valid');
+
+  if (reason) {
+    log.decision = 'refused';
+    log.reason = reason;
+    // Read the rest of the body before the answer, so the client can finish
+    // sending the pack. Stop after MAX_REFUSED_BODY_BYTES.
+    let drained = 0;
+    await new Promise((resolve) => {
+      if (src.readableEnded || bodyError) {
+        resolve();
+        return;
+      }
+      src.on('data', (chunk) => {
+        drained += chunk.length;
+        if (drained > MAX_REFUSED_BODY_BYTES) {
+          src.destroy();
+          resolve();
+        }
+      });
+      src.on('end', resolve);
+      src.on('error', resolve);
+      src.on('close', resolve);
+      src.resume();
+    });
+    if (bodyError || drained > MAX_REFUSED_BODY_BYTES) {
+      res.destroy();
+      log.status = 0;
+      return;
+    }
+    const result = refusalResult(commands, capabilities, reason);
+    res.writeHead(200, {
+      'content-type': 'application/x-git-receive-pack-result',
+      'cache-control': 'no-cache',
+      'content-length': result.length,
+    });
+    res.end(result);
+    log.status = 200;
+    return;
+  }
+
+  await forward(res, config.gitUpstream, target, 'POST', headers, { head, rest: src }, log, gitStatus);
+}
+
+async function handleApi(req, res, config, log, apiPath, search) {
+  if (!config.api) throw new Refusal(404, 'the API is turned off');
+  const segments = apiPath.split('/').slice(1);
+  if (!segments.every((s) => SEGMENT_RE.test(s) && s !== '.' && s !== '..')) {
+    throw new Refusal(404, 'API path is not valid');
+  }
+  const rule = API_RULES.find((r) => r.method === req.method && r.re.test(apiPath));
+  if (!rule) throw new Refusal(403, `${req.method} ${apiPath} is not allowed`);
+  const owner = segments[1];
+  const repo = segments[2];
+  if (!OWNER_RE.test(owner)) throw new Refusal(404, 'owner name is not valid');
+  checkRepoName(repo);
+  log.owner = owner;
+  log.repo = repo;
+
+  const entry = findOwner(config, owner);
+  if (entry && entry.repos && !entry.repos.has(repo.toLowerCase())) {
+    throw new Refusal(403, `${owner}/${repo} is not in the allowed repositories`);
+  }
+  let token = null;
+  if (entry) token = readToken(entry.token);
+  else if (!(config.publicRead && req.method === 'GET')) throw new Refusal(403, `owner ${owner} is not allowed`);
+
+  let body = null;
+  if (req.method !== 'GET') {
+    body = await readBody(req, MAX_API_BODY_BYTES);
+  }
+  const headers = pickHeaders(req.headers, API_REQUEST_HEADERS);
+  headers['user-agent'] = headers['user-agent'] || `gitwarden/${VERSION}`;
+  headers.accept = headers.accept || 'application/vnd.github+json';
+  if (token) headers.authorization = `Bearer ${token}`;
+  if (body) headers['content-length'] = body.length;
+  else delete headers['content-length'];
+  const upBody = body ? Readable.from([body]) : null;
+
+  await forward(res, config.apiUpstream, apiPath + search, req.method, headers, upBody, log);
+}
+
+// Reads the request body up to limit bytes. A larger body is read to the end
+// (up to MAX_DISCARD_BYTES) and dropped, so the client gets the 413 answer.
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > MAX_DISCARD_BYTES) {
+        req.destroy();
+        reject(new Refusal(413, 'request body is too large'));
+        return;
+      }
+      if (size <= limit) chunks.push(c);
+    });
+    req.on('end', () => {
+      if (size > limit) reject(new Refusal(413, 'request body is too large'));
+      else resolve(Buffer.concat(chunks));
+    });
+    req.on('error', () => reject(new Refusal(400, 'request body is not valid')));
+  });
+}
+
+// --- server ---------------------------------------------------------------
+
+function createServer(config, options = {}) {
+  const lookupDefaultBranch = makeDefaultBranchLookup(config);
+  const writeLog = options.log || ((entry) => process.stdout.write(`${JSON.stringify(entry)}\n`));
+
+  const server = http.createServer(async (req, res) => {
+    const started = Date.now();
+    const log = { time: new Date(started).toISOString(), method: req.method };
+    try {
+      const q = req.url.indexOf('?');
+      const urlPath = q === -1 ? req.url : req.url.slice(0, q);
+      const search = q === -1 ? '' : req.url.slice(q);
+      log.path = urlPath;
+      if (!urlPath.startsWith('/')) throw new Refusal(400, 'use a path, not a full URL');
+
+      if (urlPath === API_PREFIX || urlPath.startsWith(`${API_PREFIX}/`)) {
+        await handleApi(req, res, config, log, urlPath.slice(API_PREFIX.length), search);
+      } else {
+        const match = GIT_PATH_RE.exec(urlPath);
+        if (!match) throw new Refusal(404, 'not a git smart HTTP path');
+        await handleGit(req, res, config, lookupDefaultBranch, log, match, search);
+      }
+      log.decision = log.decision || (log.error ? 'failed' : 'forwarded');
+    } catch (err) {
+      const refusal = err instanceof Refusal ? err : new Refusal(500, 'internal error');
+      if (!(err instanceof Refusal)) log.error = err.message;
+      log.decision = err instanceof Refusal ? 'refused' : 'failed';
+      log.reason = refusal.message;
+      log.status = refusal.status;
+      if (res.destroyed || req.socket.destroyed) {
+        log.status = 0;
+        log.error = log.error || 'client closed the connection';
+      } else if (!res.headersSent) {
+        res.writeHead(refusal.status, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' });
+        res.end(`gitwarden: ${refusal.message}\n`);
+      } else {
+        res.destroy();
+      }
+      req.resume();
+    } finally {
+      log.ms = Date.now() - started;
+      writeLog(log);
+    }
+  });
+  // Large pushes can take a long time to send. A connection with no traffic
+  // for IDLE_TIMEOUT_MS is closed.
+  server.requestTimeout = 30 * 60 * 1000;
+  server.timeout = IDLE_TIMEOUT_MS;
+  server.maxConnections = 64;
+  return server;
+}
+
+function main() {
+  const arg = process.argv[2];
+  if (arg !== undefined && arg !== '--version' && arg !== '--check') {
+    process.stderr.write('usage: gitwarden [--check | --version]\n');
+    process.exit(2);
+  }
+  if (arg === '--version') {
+    process.stdout.write(`${VERSION}\n`);
+    return;
+  }
+  const file = process.env.GITWARDEN_CONFIG || '/etc/gitwarden.json';
+  let config;
+  try {
+    config = loadConfig(file);
+    if (arg === '--check') {
+      for (const entry of config.owners.values()) readToken(entry.token);
+      process.stdout.write('config ok\n');
+      return;
+    }
+  } catch (err) {
+    process.stderr.write(`gitwarden: ${err.message}\n`);
+    process.exit(1);
+  }
+  const server = createServer(config);
+  server.listen(config.port, config.host, () => {
+    const addr = server.address();
+    process.stdout.write(`${JSON.stringify({ time: new Date().toISOString(), event: 'listening', host: addr.address, port: addr.port, version: VERSION })}\n`);
+  });
+  const stop = () => server.close(() => process.exit(0));
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
+}
+
+if (require.main === module) main();
+
+module.exports = {
+  VERSION,
+  checkConfig,
+  createPktParser,
+  checkCommands,
+  createServer,
+  loadConfig,
+  parseCommands,
+  parsePktLines,
+  readToken,
+  refusalResult,
+};

@@ -1,0 +1,8 @@
+{
+  "sandbox": {
+    "enabled": true,
+    "network": {
+      "allowedDomains": ["127.0.0.3"]
+    }
+  }
+}

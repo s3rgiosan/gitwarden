@@ -1,0 +1,28 @@
+{
+  "name": "@s3rgiosan/gitwarden",
+  "version": "0.1.0",
+  "description": "Loopback proxy between git clients and GitHub that holds the tokens and refuses pushes to the default branch, so sandboxed AI agents can push branches and open pull requests without seeing a token.",
+  "license": "MIT",
+  "author": "Sérgio Santos",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/s3rgiosan/gitwarden.git"
+  },
+  "bin": {
+    "gitwarden": "gitwarden"
+  },
+  "files": [
+    "gitwarden",
+    "docs",
+    "examples",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

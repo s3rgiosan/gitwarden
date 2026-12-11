@@ -1,0 +1,12 @@
+{
+  "listen": { "host": "127.0.0.3", "port": 8080 },
+  "owners": {
+    "your-user": { "token": "your-user" },
+    "your-org": { "token": "your-org", "repos": ["website", "plugin"] }
+  },
+  "protectedBranches": ["main", "master", "production"],
+  "allowTags": false,
+  "allowDeletes": false,
+  "publicRead": false,
+  "api": true
+}

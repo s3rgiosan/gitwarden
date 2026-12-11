@@ -1,0 +1,5 @@
+# ~/.gitconfig of the agent's user: send GitHub URLs to gitwarden.
+[url "http://127.0.0.3:8080/"]
+	insteadOf = https://github.com/
+	insteadOf = git@github.com:
+	insteadOf = ssh://git@github.com/
